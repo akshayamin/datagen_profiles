@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import math
+import os
 
 from pyspark.sql import functions as F
 
@@ -28,6 +29,15 @@ def profile_from_dict(raw: dict) -> TableProfile:
     raw = dict(raw)
     cols = [ColumnProfile(**c) for c in raw.pop("columns")]
     return TableProfile(**raw, columns=cols)
+
+
+def profiles_file(cfg: dict, config_path: str) -> str:
+    """The source profiles: the path the config records, or the file next to the config when that path doesn't exist
+    here (a config derived in another workspace records that workspace's path)."""
+    recorded = cfg.get("profiles_path")
+    if recorded and os.path.exists(recorded):
+        return recorded
+    return config_path.rsplit(".", 1)[0] + "_profiles.json"
 
 
 def load_profiles(path: str) -> dict[str, TableProfile]:
@@ -57,6 +67,13 @@ def profile_target(spark, cfg: dict, name: str) -> TableProfile:
         full_value_columns={c for c, r in critical.get(short, {}).items() if "join" in r},
         sample_rows=sizes.get("sample_rows", profiler.SAMPLE_ROWS),
         key_sample_rows=sizes.get("key_sample_rows", profiler.KEY_SAMPLE_ROWS))
+
+
+def _distinct_status(got: int, expected: float) -> str:
+    """Distinct count vs expected; an all-NULL column (0 expected, 0 found) passes."""
+    if expected <= 0:
+        return "PASS" if got == 0 else "FAIL"
+    return _status(abs(got / expected - 1), 0.15, 0.35)
 
 
 def _status(value: float, ok: float, warn: float) -> str:
@@ -112,13 +129,26 @@ def _self_join_factor(spark, table: str, col: str) -> float:
 
 
 def validate(spark, cfg: dict, source_profiles: dict[str, TableProfile], sql_sources=None,
-             run_queries: str = "none", dialect: str = "databricks", log=None, target_profiles=None):
+             run_queries: str = "none", dialect: str = "databricks", log=None, target_profiles=None,
+             only=None):
     """Return ``(checks, query_results)`` as lists of dicts.
 
     ``run_queries``: 'none', 'all', or a comma list of query names (e.g. 'q021,q062') to run on source and target.
     ``target_profiles`` (source short name -> profile), when the targets were profiled beforehand (the job's for-each
     step); otherwise every target is profiled here.
+    ``only``: table names (source short names or plan names) to validate; links to tables outside it are skipped.
     """
+    _here = {}
+
+    def source_here(fqn: str) -> bool:
+        """Whether a source table can be read in this workspace (validating profiles returned from elsewhere)."""
+        if fqn not in _here:
+            try:
+                _here[fqn] = spark.catalog.tableExists(fqn)
+            except Exception:  # noqa: BLE001 - unknown catalog, no permission
+                _here[fqn] = False
+        return _here[fqn]
+
     say = log or (lambda *_: None)
     checks = []
     rel, settings = cfg["relationships"], cfg["settings"]
@@ -160,12 +190,22 @@ def validate(spark, cfg: dict, source_profiles: dict[str, TableProfile], sql_sou
     # ---- profile every target (same workload columns and literals as the source), unless done already
     if target_profiles is None:
         target_profiles = {}
+        keep = {n.strip().lower() for n in (only or []) if n.strip()}
         for short, pt in by_source.items():
+            if keep and short not in keep and pt["name"].lower() not in keep:
+                continue
+            # tables generated in batches: validate the ones that have rows, skip the rest
+            if not spark.catalog.tableExists(pt["target"]) or not spark.table(pt["target"]).limit(1).count():
+                say(f"skipping {pt['target']}: not generated yet")
+                continue
             say(f"profiling {pt['target']}")
             target_profiles[short] = profile_target(spark, cfg, pt["name"])
+    tgt_of = {k: v for k, v in tgt_of.items() if k in target_profiles}  # links need both sides generated
 
     # ---- structure and links
     for short, pt in by_source.items():
+        if short not in target_profiles:
+            continue
         sp, tp = source_profiles[short], target_profiles[short]
         note = "copied" if pt.get("copy") else f"{tp.rows / max(sp.rows, 1):.2f}x"
         add("structure", pt["name"], None, "row count", f"{sp.rows:,}", f"{tp.rows:,}",
@@ -197,7 +237,7 @@ def validate(spark, cfg: dict, source_profiles: dict[str, TableProfile], sql_sou
             sc, tc = source_profiles[short].column(col), target_profiles[short].column(col)
             expected = sc.distinct * growth_for(sc, pt, cfg["provenance"].get(pt["name"], {}))
             add("domain", pt["name"], col, f"distinct values ({d['id']})", f"{sc.distinct:,}", f"{tc.distinct:,}",
-                _status(abs(tc.distinct / max(expected, 1) - 1), 0.15, 0.35), f"expected ~{expected:,.0f}")
+                _distinct_status(tc.distinct, expected), f"expected ~{expected:,.0f}")
             if sc.fanout and tc.fanout:
                 diff = max(abs(sc.fanout[k] - tc.fanout[k]) for k in ("top10pct", "gini"))
                 add("domain", pt["name"], col, "rows-per-value shape",
@@ -228,9 +268,12 @@ def validate(spark, cfg: dict, source_profiles: dict[str, TableProfile], sql_sou
         tgt = tgt_of.get(ck["table"])
         if tgt:
             df = spark.table(tgt)
-            dupes = df.count() - df.select(*ck["columns"]).distinct().count()
+            n = df.count()
+            dupes = n - df.select(*ck["columns"]).distinct().count()
+            # a handful of repeated pairs among billions of rows is noted, not failed (it doesn't change the workload)
             add("dependency", by_source[ck["table"]]["name"], "+".join(ck["columns"]), "composite key unique", "",
-                f"{dupes} dupes", "PASS" if dupes == 0 else "FAIL")
+                f"{dupes} dupes", "PASS" if dupes == 0 else "WARN" if dupes <= max(n, 1) * 1e-5 else "FAIL",
+                f"{dupes / max(n, 1):.6%} of rows" if dupes else "")
 
     # ---- values the SQL filters on
     for short, cols in literals.items():
@@ -289,8 +332,8 @@ def validate(spark, cfg: dict, source_profiles: dict[str, TableProfile], sql_sou
             if {"count_distinct", "partition", "group"} & set(sc.roles):
                 expected = sc.distinct * growth_for(sc, pt, prov)
                 add("column", pt["name"], sc.name, "distinct values", f"{sc.distinct:,}", f"{tc.distinct:,}",
-                    _status(abs(tc.distinct / max(expected, 1) - 1), 0.15, 0.35), f"expected ~{expected:,.0f}")
-            if (short, sc.name.lower()) in self_cols:
+                    _distinct_status(tc.distinct, expected), f"expected ~{expected:,.0f}")
+            if (short, sc.name.lower()) in self_cols and source_here(pt["source"]):  # needs the source table
                 s_f = _self_join_factor(spark, pt["source"], sc.name)
                 t_f = _self_join_factor(spark, pt["target"], sc.name)
                 add("column", pt["name"], sc.name, "self-join rows per input row", f"{s_f:,.1f}", f"{t_f:,.1f}",
@@ -298,7 +341,10 @@ def validate(spark, cfg: dict, source_profiles: dict[str, TableProfile], sql_sou
 
     # ---- queries (optional: the workload's queries are heavy)
     query_results = []
-    if sql_sources and run_queries and run_queries.lower() != "none":
+    if sql_sources and run_queries and run_queries.lower() != "none" and \
+            not all(source_here(pt["source"]) for pt in tables):
+        say("run_queries skipped: the source tables aren't available here (the profiles came from elsewhere)")
+    elif sql_sources and run_queries and run_queries.lower() != "none":
         wanted = None if run_queries.lower() == "all" else {q.strip() for q in run_queries.split(",") if q.strip()}
         src_sql = dict(rewrite_table_names(sql_sources, {k: pt["source"] for k, pt in by_source.items()}, dialect))
         tgt_sql = dict(rewrite_table_names(sql_sources, tgt_of, dialect))

@@ -33,11 +33,13 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC The library wheel ships in `wheels/` next to this notebook. If it lives elsewhere, change the path below.
+# MAGIC The two libraries this needs (dbldatagen and sqlglot) ship as wheels in `wheels/` next to this notebook and are
+# MAGIC installed from there, without any package index: no PyPI access is needed. pydantic 2 and pyyaml come with the
+# MAGIC Databricks runtime (e.g. serverless environment version 6). If the wheels live elsewhere, change the paths.
 
 # COMMAND ----------
 
-# MAGIC %pip install ./wheels/dbldatagen-0.4.0.post2-py3-none-any.whl "pydantic>=2.0" sqlglot pyyaml
+# MAGIC %pip install --no-index --no-deps ./wheels/dbldatagen-0.4.0.post2-py3-none-any.whl ./wheels/sqlglot-30.26.0-py3-none-any.whl
 
 # COMMAND ----------
 
@@ -55,6 +57,13 @@ import time
 BASE = os.getcwd()  # the notebook's folder; the `synth` package sits next to it
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
+
+import pydantic  # noqa: E402
+import yaml  # noqa: E402,F401 - comes with the runtime
+
+assert int(pydantic.VERSION.split(".")[0]) >= 2, (
+    f"pydantic {pydantic.VERSION} is installed, but 2.x is needed: use serverless environment version 6 or later (or a "
+    f"runtime that ships pydantic 2)")
 
 from synth import pipeline, profiler  # noqa: E402
 from synth.nb import flag, param, show, show_provenance, show_relationships, show_tables  # noqa: E402

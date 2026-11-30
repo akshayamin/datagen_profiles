@@ -18,9 +18,10 @@ overlaps and self-join fan-out are reproduced, and values the SQL filters on are
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from dbldatagen.core import ColumnSpec, DataGenPlan, TableSpec, generate, resolve_plan
 from dbldatagen.core.spec.schema import (
@@ -33,7 +34,6 @@ from dbldatagen.core.spec.schema import (
     SequenceColumn,
     Uniform,
     ValuesColumn,
-    WeightedValues,
     Zipf,
 )
 from pyspark.sql import functions as F
@@ -43,10 +43,13 @@ from .relationships import Relationships
 
 NULL_FLOOR = 1e-4  # dbldatagen core's null-mask granularity
 CODE_KEY = re.compile(r"(_cd$|_code$|_cd_|_typ$|_type$|_grp$|_ind$)")
+SMALL_TABLE = 10_000  # tables this small draw weighted values stratified (exact counts), not at random
 LONG_LIST = 64  # longer weighted lists use a binary search: core's WeightedValues emits one CASE branch per value
 CAL_MAX_VALUES = 100_000
-CAL_MAX_ROWS = 400_000
+CAL_MAX_ROWS = 1_000_000
+CAL_MIN_VALUES = 500  # fewest values a calibration sample uses (for very high rows-per-value)
 PRIME = 1_000_000_007
+ANCHOR_SKEW_GINI = float("inf")  # off: calibrated Zipf heads are ~100x hotter than the source top key (hot-key stragglers); anchors spread evenly
 SPREAD_MEAN = 2.5  # columns with this many rows per value or fewer spread rows evenly instead of random draws
 
 
@@ -86,7 +89,9 @@ class Settings:
 
 
 def sql_str(value) -> str:
-    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+    """A Spark SQL string literal. Apostrophes are written as \\u0027 (Spark reads it as '): a backslash-escaped
+    quote breaks dbldatagen's plan check, which only knows '' escapes, and Spark reads '' as two adjacent literals."""
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\u0027") + "'"
 
 
 def icdf_sql(u: str, knots: list) -> str:
@@ -237,8 +242,11 @@ def calibrate_index(spark, target: dict | None, size: int, draws: int, seed: int
     """
     if not target or size <= 1 or draws <= 1:
         return "Uniform", Uniform(), {}
-    s = min(size, CAL_MAX_VALUES)
-    n = max(2, min(int(round(s * draws / size)), CAL_MAX_ROWS))
+    # keep the real rows-per-value in the sample: random noise alone gives a Gini of ~0.28 at 4 rows per value but
+    # ~0.04 at 160, so a sample at a lower mean picks too flat a distribution (Uniform looked right at 4 rows/value)
+    mean = draws / size
+    s = min(size, CAL_MAX_VALUES, max(CAL_MIN_VALUES, int(CAL_MAX_ROWS // max(mean, 1e-9))))
+    n = max(2, min(int(round(s * mean)), CAL_MAX_ROWS))
     key = (round(target["top10pct"], 3), round(target["gini"], 3), round(target.get("coverage", 1), 3), s, n)
     if key in _CAL_CACHE:
         return _CAL_CACHE[key]
@@ -330,14 +338,14 @@ class TableBuild:
     def weighted_pick(self, name: str, values: list[str], counts: list, null_fraction: float = 0.0) -> str:
         """SQL picking one of ``values`` (as strings) with probability proportional to ``counts``.
 
-        Short lists use core's WeightedValues. Long lists (day histograms, full key lists) use Walker's alias method:
+        Short lists use cumulative thresholds (``cum_pick``). Long lists (day histograms, full key lists) use Walker's alias method:
         two uniform draws and two array lookups per row, exact weights, and no CASE branch per value (core's
         WeightedValues emits one per value, which breaks Spark code generation for long lists).
         """
         if len(values) <= LONG_LIST:
-            return self.helper(ColumnSpec(name=name, dtype=DataType.STRING, null_fraction=null_fraction,
-                                          gen=ValuesColumn(values=list(values), distribution=WeightedValues(
-                                              weights={v: float(c) for v, c in zip(values, counts)}))))
+            # cumulative thresholds on a full-precision uniform: core's WeightedValues draws at 1e-4 resolution,
+            # which drops (or rounds up to 0.01%) values rarer than that, e.g. a filter literal on 600 of 750M rows
+            return self.cum_pick(name, [sql_str(v) for v in values], counts, null_fraction)
         prob, alias = alias_table([float(c) for c in counts])
         n = len(values)
         u1 = self.uniform(f"{name}__u1", null_fraction)
@@ -350,10 +358,32 @@ class TableBuild:
         return self.expr_helper(f"{name}__pick", f"(CASE WHEN {u1} IS NULL THEN NULL ELSE "
                                                  f"element_at({arr}, ({pick}) + 1) END)")
 
+    def cum_pick(self, name: str, keys: list[str], weights: list, null_fraction: float = 0.0) -> str:
+        """SQL picking one of ``keys`` (SQL expressions) with probability proportional to ``weights``, exactly:
+        cumulative thresholds on a uniform drawn at full double precision (2**53)."""
+        if self.rows <= SMALL_TABLE:
+            # small tables: evenly spaced draws in a scrambled order, so each value's row count is its source share
+            # to within one row (random draws can easily miss values expected once or twice in a 57-row table)
+            n, salt = max(self.rows, 1), sum(map(ord, name)) * 7919
+            u = self.expr_helper(f"{name}__u", f"((pmod({self.row_index()} * {coprime(n, 2_654_435_761 + salt)} + "
+                                               f"{salt % n}, {n}) + 0.5) / {n})")
+            if null_fraction > 0:
+                keys, weights = list(keys) + ["NULL"], [float(w) * (1 - null_fraction) / (float(sum(weights)) or 1.0)
+                                                         for w in weights] + [null_fraction]
+        else:
+            u = self.uniform(f"{name}__u", null_fraction)
+        total = float(sum(weights)) or 1.0
+        whens, cum = [], 0.0
+        for k, w in zip(keys[:-1], weights[:-1]):
+            cum += float(w) / total
+            whens.append(f"WHEN {u} < {cum!r} THEN {k}")
+        return self.expr_helper(name, f"(CASE WHEN {u} IS NULL THEN NULL {' '.join(whens)} ELSE {keys[-1]} END)")
+
     def literal_bucket(self, name: str, weights: dict, dtype=DataType.LONG) -> str:
-        values = [int(k) for k in weights] if dtype == DataType.LONG else list(weights)
-        return self.helper(ColumnSpec(name=name, dtype=dtype, gen=ValuesColumn(
-            values=values, distribution=WeightedValues(weights={str(k): w for k, w in weights.items()}))))
+        """Which literal a row takes (its key), or -1 for none; exact for literals far rarer than 1e-4."""
+        items = sorted(weights.items(), key=lambda kv: kv[0] == "-1")  # the common 'no literal' bucket last
+        keys = [str(int(k)) if dtype == DataType.LONG else sql_str(k) for k, _ in items]
+        return self.cum_pick(name, keys, [w for _, w in items])
 
     def columns(self):
         return self.base + self.exprs + self.dependent
@@ -362,10 +392,62 @@ class TableBuild:
 # ------------------------------------------------------------------------------------------------ derive
 
 
+def _yyyymmdd_day(v) -> int | None:
+    """Unix day of an integer like 20221216, or None when it isn't a valid yyyyMMdd date."""
+    try:
+        n = int(float(v))
+        if n != float(v) or not 19000101 <= n <= 21001231:
+            return None
+        return (_dt.date(n // 10000, n // 100 % 100, n % 100) - _dt.date(1970, 1, 1)).days
+    except (TypeError, ValueError):
+        return None
+
+
+def int_date_view(cp: ColumnProfile) -> ColumnProfile:
+    """An integer column holding yyyyMMdd dates (20221216), seen as a date stored as yyyyMMdd.
+
+    The profiler recognises dates stored as text; integers like these are profiled as numbers, and a numeric rule
+    would make 20175663-style values and far too many distinct days. Seen as a date, it gets the date rule (over the
+    source's day range, quantiles converted to unix days) and is written back as int(yyyyMMdd). Other columns are
+    returned unchanged.
+    """
+    if cp.family != "integer" or cp.encoded or not cp.quantiles or cp.min is None or cp.max is None:
+        return cp
+    if _yyyymmdd_day(cp.min) is None or _yyyymmdd_day(cp.max) is None:
+        return cp
+    values = [x for _, x in cp.quantiles] + [v for v, _ in (cp.top_values or [])]
+    if sum(_yyyymmdd_day(v) is not None for v in values) < 0.99 * len(values):
+        return cp
+    days = [[p, float(_yyyymmdd_day(x))] for p, x in cp.quantiles if _yyyymmdd_day(x) is not None]
+    return replace(cp, encoded={"kind": "date", "format": "yyyyMMdd", "min": float(_yyyymmdd_day(cp.min)),
+                                "max": float(_yyyymmdd_day(cp.max)), "from_integer": True}, quantiles=days)
+
+
+def usable_derived_columns(derived_columns: list) -> dict:
+    """(table, column) -> rule for derived columns that can be generated: no cycles, no chains.
+
+    Two columns with identical values are each recorded as derived from the other (loaddate <-> extractdate); a
+    column derived from a column that is itself derived would need ordered evaluation. The first rule (in the
+    recorded order) is kept; a rule whose column is another kept rule's source, or whose source is itself derived,
+    is dropped, so that column is generated on its own and the kept rule follows it.
+    """
+    kept, targets, sources = {}, set(), set()
+    for x in derived_columns:
+        t, col, src = x["table"], x["column"].lower(), x["source"].lower()
+        if (t, col) in sources or (t, src) in targets or (t, col) in targets:
+            continue
+        kept[(t, col)] = x
+        targets.add((t, col))
+        sources.add((t, src))
+    return kept
+
+
 def derive_config(spark, profiles: dict[str, TableProfile], rel: Relationships, facts, settings: Settings,
                   calibrate: bool = True, log=None) -> dict:
     say = log or (lambda *_: None)
     warnings = list(rel.warnings)
+    # integer columns that hold yyyyMMdd dates are generated as dates (see int_date_view)
+    profiles = {t: replace(p, columns=[int_date_view(c) for c in p.columns]) for t, p in profiles.items()}
     target = {t: settings.target_short(t) for t in profiles}
 
     # ---- tables copied unchanged: small code lookups (keyed by a code such as category_cd, or with no key),
@@ -396,14 +478,15 @@ def derive_config(spark, profiles: dict[str, TableProfile], rel: Relationships, 
     referenced |= {lk["parent_table"] for lk in rel.links if lk["kind"] != "overlap"}
     event_tables = set(profiles) - copied - referenced
 
-    domain_plans, spread = [], {}  # spread: (table, column) -> (values, rows) for anchors spread over rows
+    domain_plans, spread = [], {}  # spread: (table, column) -> (values, rows) for columns spread over rows in runs
+    composite_first = {(ck["table"], ck["columns"][0].lower()) for ck in rel.composite_keys}
     for d in rel.domains:
         plan = _plan_domain(spark, d, profiles, settings, rows, copied, builds, handled, calibrate, warnings, say,
-                            spread)
+                            spread, composite_first)
         if plan:
             domain_plans.append(plan)
 
-    derived = {(x["table"], x["column"].lower()): x for x in rel.derived_columns}
+    derived = usable_derived_columns(rel.derived_columns)
     fds = {(x["table"], x["dependent"].lower()): x for x in rel.functional_dependencies}
     # composite keys (account_id + txn_source): rows sharing a key get different second-column values
     composite = {}
@@ -433,6 +516,8 @@ def derive_config(spark, profiles: dict[str, TableProfile], rel: Relationships, 
                 continue
             if key in composite and cp.top_values:
                 _rule_composite(b, cp, composite[key])
+            elif key in composite and cp.kind in ("string", "integer", "decimal", "number") and cp.distinct > 1:
+                _rule_self_domain(spark, b, cp, prof, settings, rows[t], False, calibrate, t, composite=composite[key])
             elif key in fds:
                 _rule_fd(b, cp, fds[key])
             elif key in derived:
@@ -449,6 +534,10 @@ def derive_config(spark, profiles: dict[str, TableProfile], rel: Relationships, 
                 _rule_temporal(b, cp, shift_days if cp in temporal else 0, tiles)
             elif _is_categorical(cp, settings.top_n):
                 _rule_values(b, cp, warnings, t)
+            elif cp.quantiles and cp.roles and cp.kind in ("integer", "decimal", "float", "number") \
+                    and cp.distinct > settings.top_n and cp.unique_ratio < 0.5 and (_fractional(cp) or not cp.id_like):
+                # a repeating number the SQL groups / joins / filters on: keep its distinct values and their skew
+                _rule_icdf(b, cp, discrete=(spark, settings, rows[t], calibrate), prof=prof)
             elif cp.quantiles and (_fractional(cp) or (cp.kind in ("integer", "decimal", "number")
                                                          and cp.unique_ratio < 0.95 and not cp.id_like)):
                 _rule_icdf(b, cp)
@@ -541,12 +630,10 @@ def _is_categorical(cp: ColumnProfile, top_n: int) -> bool:
 def _rule_values(b: TableBuild, cp: ColumnProfile, warnings, t):
     values = [v for v, _ in cp.top_values]
     nf = _null(cp)
-    if cp.family == "boolean":
-        bools = [str(v).lower() == "true" for v in values]
-        spec = ColumnSpec(name=cp.name, dtype=DataType.BOOLEAN, null_fraction=nf, nullable=nf > 0,
-                          gen=ValuesColumn(values=bools, distribution=WeightedValues(
-                              weights={str(bv): n for bv, (_, n) in zip(bools, cp.top_values)})))
-        b.base.append(spec)
+    if cp.family == "boolean":  # exact weights too (a rare 'true' can be far below core's 1e-4 resolution)
+        keys = ["true" if str(v).lower() == "true" else "false" for v in values]
+        pick = b.cum_pick(f"__{cp.name}__v", keys, [n for _, n in cp.top_values], nf)
+        b.exprs.append(ColumnSpec(name=cp.name, gen=ExpressionColumn(expr=f"cast({pick} as boolean)")))
     else:
         pick = b.weighted_pick(f"__{cp.name}__v", [str(v) for v in values], [n for _, n in cp.top_values], nf)
         b.exprs.append(ColumnSpec(name=cp.name, gen=ExpressionColumn(
@@ -558,13 +645,60 @@ def _rule_values(b: TableBuild, cp: ColumnProfile, warnings, t):
         warnings.append(f"{t}.{cp.name}: top {len(values)} values cover only {cov:.1%} of source rows")
 
 
+LONG_SAFE = 2 ** 62  # products below this can't overflow a long
+
+
+def _scaled(fn: str, x: str, x_max: int, mul: int, div: int) -> str:
+    """``fn(x * mul / div)`` for 0 <= x < x_max. Spark multiplies two longs as a long, so when ``x_max * mul`` could
+    overflow (a 90B-row table spread over 139M values) the product is taken in double instead: exact to ~1e-8 of a
+    value, which can only move a row at a run boundary to the neighbouring value."""
+    if x_max * mul < LONG_SAFE:
+        return f"{fn}({x} * {mul} / {div})"
+    return f"{fn}(cast({x} as double) * {mul} / {div})"
+
+
+
+def _mulmod(x: str, x_max: int, a: int, n: int, plus: str = "") -> str:
+    """``pmod(x * a + plus, n)`` for 0 <= x < x_max, exact: in decimal(38,0) when ``x_max * a`` could overflow a long."""
+    tail = f" + {plus}" if plus else ""
+    if x_max * a < LONG_SAFE:
+        return f"pmod({x} * {a}{tail}, {n})"
+    return f"cast(pmod(cast({x} as decimal(38,0)) * {a}{tail}, {n}) as bigint)"
+
+def _group_and_position(b: TableBuild, info: tuple) -> tuple[str, str]:
+    """(group SQL, position-in-group SQL) of a composite key's first column: ``info`` is (values, rows) for a column
+    spread over rows in even runs, or the SQL pair itself."""
+    if isinstance(info[0], str):
+        return info
+    size, n = info
+    i = b.row_index()
+    group = _scaled("floor", i, n, size, n)
+    return group, f"({i} - {_scaled('ceil', group, size, n, size)})"
+
+
+def _contiguous_groups(i: str, m: int, k1: int, r: int, k2: int) -> tuple[str, str]:
+    """Rows [0, m) split evenly into k1 contiguous groups, then rows [m, m + r) into k2 more.
+
+    Returns (group number SQL, first-row SQL template with ``{g}`` for the group), so a row's position within its
+    group is ``i - first``."""
+    parts_g, parts_f = [], []
+    if k1 > 0 and m > 0:
+        parts_g.append((f"{i} < {m}", _scaled("floor", i, m, k1, m)))
+        parts_f.append((f"{{g}} < {k1}", _scaled("ceil", "{g}", k1, m, k1)))
+    if k2 > 0 and r > 0:
+        off = k1 if (k1 > 0 and m > 0) else 0
+        parts_g.append(("true", f"({off} + {_scaled('floor', f'({i} - {m})', r, k2, r)})"))
+        parts_f.append(("true", f"({m} + {_scaled('ceil', '({g} - ' + str(off) + ')', k2, r, k2)})"))
+    if len(parts_g) == 1:
+        return parts_g[0][1], parts_f[0][1]
+    return (f"(CASE WHEN {parts_g[0][0]} THEN {parts_g[0][1]} ELSE {parts_g[1][1]} END)",
+            f"(CASE WHEN {parts_f[0][0]} THEN {parts_f[0][1]} ELSE {parts_f[1][1]} END)")
+
+
 def _rule_composite(b: TableBuild, cp: ColumnProfile, info: tuple):
     """Second column of a composite key: each row of a key group gets the next value (most frequent first)."""
-    size, n = info
     values = [v for v, _ in cp.top_values]
-    i = b.row_index()
-    group = f"floor({i} * {size} / {n})"
-    pos = f"({i} - ceil({group} * {n} / {size}))"
+    group, pos = _group_and_position(b, info)
     arr = "array(" + ", ".join(sql_str(v) for v in values) + ")"
     expr = f"cast(element_at({arr}, cast(pmod({pos}, {len(values)}) as int) + 1) as {_cast_target(cp.data_type)})"
     b.exprs.append(ColumnSpec(name=cp.name, gen=ExpressionColumn(expr=expr)))
@@ -640,11 +774,28 @@ def _rule_temporal(b: TableBuild, cp: ColumnProfile, shift_days: int, tiles: int
                                                      else "empirical distribution"), "details": detail}
 
 
-def _rule_icdf(b: TableBuild, cp: ColumnProfile):
+def _rule_icdf(b: TableBuild, cp: ColumnProfile, discrete: tuple | None = None, prof: TableProfile | None = None):
+    """Numbers from the source's quantiles. ``discrete=(spark, settings, rows, calibrate)``: draw one of the source's
+    distinct values instead of a fresh number per row (repeating workload columns: GROUP BY keys and the like keep
+    their distinct count and rows-per-value skew), plus the SQL's filter literals at their source frequency."""
     knots = [list(k) for k in cp.quantiles]
     if cp.min is not None and not cp.encoded:
         knots[0][1], knots[-1][1] = float(cp.min), float(cp.max)
-    u = b.uniform(f"__{cp.name}__u", _null(cp))
+    detail_extra = ""
+    if discrete:
+        spark, settings, n_t, calibrate = discrete
+        size = max(1, round(cp.distinct * (settings.scale if settings.grow_ids and cp.id_like else 1.0)))
+        label, dist, _ = (calibrate_index(spark, cp.fanout, size, n_t, settings.seed)
+                          if calibrate and cp.fanout else ("Uniform", Uniform(), {}))
+        j = b.index(f"__{cp.name}__j", size, dist)
+        u = b.expr_helper(f"__{cp.name}__q", f"((pmod(cast({j} as decimal(38,0)) * {coprime(size)} + "
+                                             f"{sum(map(ord, cp.name)) % size}, {size}) + 0.5) / {size})")
+        if _null(cp) > 0:
+            un = b.uniform(f"__{cp.name}__m", _null(cp))
+            u = f"(CASE WHEN {un} IS NULL THEN NULL ELSE {u} END)"
+        detail_extra = f"; {size:,} distinct values, {label} skew"
+    else:
+        u = b.uniform(f"__{cp.name}__u", _null(cp))
     x = icdf_sql(u, knots)
     if cp.encoded:  # number stored as text: same number of decimals as the source
         expr = f"format_string('%.{cp.encoded.get('scale', 0)}f', {x})"
@@ -655,10 +806,18 @@ def _rule_icdf(b: TableBuild, cp: ColumnProfile):
         expr = f"cast(round({x}, {scale}) as {cp.data_type})"
     else:
         expr = f"cast({x} as {cp.data_type})"
+    lits = {v: n for v, n in (cp.literal_counts or {}).items() if n > 0}
+    if discrete and lits and prof is not None:  # filter literals at their source share, exactly
+        keys = [f"cast({sql_str(v)} as {_cast_target(cp.data_type)})" for v in lits] + ["NULL"]
+        w = [n / max(prof.rows, 1) for n in lits.values()]
+        lit = b.cum_pick(f"__{cp.name}__lit", keys, w + [max(1e-9, 1 - sum(w))])
+        expr = f"coalesce({lit}, {expr})"
+        detail_extra += f"; {len(lits)} filtered value(s) at their source frequency"
     b.exprs.append(ColumnSpec(name=cp.name, gen=ExpressionColumn(expr=f"cast({expr} as {_cast_target(cp.data_type)})")))
-    b.provenance[cp.name] = {"rule": "number: empirical distribution (inverse CDF)",
+    b.provenance[cp.name] = {"rule": "number: " + ("discrete " if discrete else "") + "empirical distribution "
+                                     "(inverse CDF)",
                              "details": f"{len(knots)} quantile knots, min {knots[0][1]:g}, max {knots[-1][1]:g}"
-                                        + (" (stored as text)" if cp.encoded else "")}
+                                        + (" (stored as text)" if cp.encoded else "") + detail_extra}
 
 
 # ------------------------------------------------------------------------------------------------ value functions
@@ -702,12 +861,15 @@ def value_fn(cp: ColumnProfile, literals: list, salt: int, key_like: bool, neede
         if key_like:
             step = max(1, (hi - lo) // max(cp.distinct - 1, 1))
             step = max(1, min(step, room // max(needed, 1)))
-            wrap = room if needed * step > room else None
-            note = f"; wraps within the column type (max {tmax:,}), so some values repeat" if wrap else ""
+            # always wrap within the type: a no-op while values fit, and no overflow if the index space ends up
+            # larger than estimated (a warning is raised when it does, through ``capacity``)
+            wrap = room
+            note = (f"; wraps within the column type (max {tmax:,}), so some values repeat"
+                    if needed * step > room else "")
             return ValueFn("int_lattice", lambda i, b=None, name="": lattice_sql(i, lo, step, lits, wrap),
                            f"source key range kept from {lo} (step {step}) and extended above the source max"
                            + (f"; {len(lits)} filtered value(s) at fixed positions" if lits else "") + note,
-                           {str(v): k for k, v in enumerate(lits)}, capacity=room // step if wrap else None)
+                           {str(v): k for k, v in enumerate(lits)}, capacity=room // step)
         span = min(max(hi - lo + 1, needed), room)
         return ValueFn("int_scrambled", lambda i, b=None, name="": affine_sql(i, lo, span),
                        f"values scrambled within [{lo}, {lo + span - 1}] (range and distinct count kept)",
@@ -747,7 +909,8 @@ def _literal_weights(cp: ColumnProfile, prof: TableProfile, index_of: dict) -> d
 # ------------------------------------------------------------------------------------------------ domains
 
 
-def _plan_domain(spark, d, profiles, settings, rows, copied, builds, handled, calibrate, warnings, say, spread):
+def _plan_domain(spark, d, profiles, settings, rows, copied, builds, handled, calibrate, warnings, say, spread,
+                 composite_first=frozenset()):
     anchor = (d["anchor"]["table"], d["anchor"]["column"])
     members = d["members"]
     if all(m["table"] in copied for m in members):
@@ -773,6 +936,21 @@ def _plan_domain(spark, d, profiles, settings, rows, copied, builds, handled, ca
             out.append({"table": m["table"], "column": m["column"], "index": "source values"})
         return {"id": d["id"], "anchor": d["anchor"], "kind": "fixed by copied table", "members": out}
 
+    # members that share no values with the anchor in the source (the SQL joins them, but nothing ever matches) keep
+    # their own values and format: the anchor's value space would force its format and capacity on them (e.g. 10M
+    # ten-character ids squeezed into the 976 values a 1-3 digit format can hold). Their match rate stays zero.
+    apart = [m for m in members if (m["table"], m["column"]) != anchor and m["table"] not in copied
+             and not m.get("overlap") and not m.get("match_rate")]
+    for m in apart:
+        prof = profiles[m["table"]]
+        cp = prof.column(m["column"])
+        _rule_self_domain(spark, builds[m["table"]], cp, prof, settings, rows[m["table"]], cp.unique_ratio >= 0.95,
+                          calibrate, m["table"])
+        builds[m["table"]].provenance[cp.name]["note"] = (f"joined to {anchor[0]}.{anchor[1]} in the SQL, but no values "
+                                                         f"are shared in the source: generated on its own")
+        handled.add((m["table"], m["column"]))
+    members = [m for m in members if m not in apart]
+
     aprof = profiles[anchor[0]]
     acp = aprof.column(anchor[1])
     a_info = next(m for m in members if (m["table"], m["column"]) == anchor)
@@ -787,8 +965,14 @@ def _plan_domain(spark, d, profiles, settings, rows, copied, builds, handled, ca
                 if n > 0]
     maxima = [int_type_max(profiles[m["table"]].column(m["column"]).data_type) for m in members]
     maxima = [x for x in maxima if x is not None]
+    # the index space is the anchor's values plus every member's own (non-matching) values, allocated after it: the
+    # key spacing must fit all of them in the narrowest column type (a DECIMAL(14,0) member of a domain whose other
+    # member has 377M ids), not only the anchor's
+    members_own = sum(max(1, round(profiles[m["table"]].column(m["column"]).distinct
+                                   * (settings.scale if settings.grow_ids else 1.0)))
+                      for m in members if (m["table"], m["column"]) != anchor)
     fn = value_fn(acp, literals, salt=sum(map(ord, d["id"])) * 7919 % 99991, key_like=True,
-                  needed=max(size_t, 1) * 4, type_max=min(maxima) if maxima else None)
+                  needed=max(max(size_t, 1) * 4, 2 * (size_t + members_own)), type_max=min(maxima) if maxima else None)
     row_fn = {}  # unique member -> (row index SQL -> domain index SQL)
     next_free = [size_t]  # private ranges are allocated after the anchor's values
 
@@ -828,8 +1012,20 @@ def _plan_domain(spark, d, profiles, settings, rows, copied, builds, handled, ca
                 idx = i
                 row_fn[(t, c)] = lambda j: j
                 info["index"] = "row number (unique key)"
+            elif (calibrate and cp.fanout and cp.fanout.get("gini", 0) >= ANCHOR_SKEW_GINI
+                  and cp.fanout.get("mean", 0) > SPREAD_MEAN and (t, c) not in composite_first):
+                # a skewed anchor (e.g. Gini 0.20 at ~650 rows per value): calibrated draws, with the index
+                # scrambled so its heavy values aren't the members' heavy values (those sit at the low indexes)
+                label, dist, cal = calibrate_index(spark, cp.fanout, size_t, n_t, settings.seed)
+                j = b.index(f"__{c}__j", size_t, dist)
+                salt = sum(map(ord, f"{t}.{c}")) * 7919 % size_t
+                idx = _mulmod(j, size_t, coprime(size_t), size_t, plus=str(salt))
+                info["index"] = f"rows drawn over {size_t:,} values ({label} skew, {n_t / size_t:.2f} rows each)"
+                info["skew"] = label
+                if cal:
+                    info["calibration"] = cal
             else:
-                idx = f"floor({i} * {size_t} / {n_t})"
+                idx = _scaled("floor", i, n_t, size_t, n_t)
                 spread[(t, c)] = (size_t, n_t)
                 info["index"] = f"rows spread over {size_t:,} values ({n_t / size_t:.2f} rows each)"
         else:
@@ -867,13 +1063,33 @@ def _plan_domain(spark, d, profiles, settings, rows, copied, builds, handled, ca
                     size, tgt = max(overlap_t, 1), m.get("fanout")
                     region = (lambda j, _o=size_t - max(overlap_t, 1): f"({_o} + {j})")
                     source = "the anchor's values"
-                if tgt and tgt.get("mean", 99) <= SPREAD_MEAN:
+                if (t, c) in composite_first:
+                    # first column of a composite key (e.g. id + source): every key's rows form one contiguous
+                    # run (matched rows first, over the shared values, then the rest over this column's own values),
+                    # so the second column can take a different value on each row of a key and the pair stays unique
+                    matched = round(rate * n_t)
+                    k_hit = max(1, min(size, round(ref_overlap * growth))) if matched > 0 else 0
+                    k_own = private_t if matched < n_t else 0
+                    if matched < n_t and k_own <= 0:  # no own values: the rest also spread over the shared ones
+                        k_own = 0
+                    groups, first = _contiguous_groups(i, matched, k_hit, n_t - matched, k_own)
+                    g = b.expr_helper(f"__{c}__g", groups)
+                    start = private(k_own) if k_own > 0 else None
+                    own = f"({start} + ({g} - {k_hit}))" if k_own > 0 else region(f"pmod({g}, {max(k_hit, 1)})")
+                    idx = f"(CASE WHEN {g} < {k_hit} THEN {region(g)} ELSE {own} END)" if k_hit else own
+                    if nf > 0:
+                        idx = f"(CASE WHEN {b.uniform(f'__{c}__m', nf)} IS NULL THEN NULL ELSE {idx} END)"
+                    spread[(t, c)] = (g, f"({i} - {first.format(g=g)})")
+                    info["index"] = (f"{rate:.1%} of rows in runs over {k_hit:,} values of {source}, the rest in "
+                                     f"runs over {k_own:,} own values (one contiguous run per key: composite key)")
+                    info["skew"] = "even runs"
+                elif tgt and tgt.get("mean", 99) <= SPREAD_MEAN:
                     # near-unique: random draws would only cover ~63% of the values, so spread rows evenly
                     matched = round(rate * n_t)
-                    hit = region(f"pmod({i} * {coprime(size)}, {size})")
+                    hit = region(_mulmod(i, n_t, coprime(size), size))
                     if private_t > 0 and matched < n_t:
                         start = private(private_t)
-                        miss = f"({start} + pmod(({i} - {matched}) * {coprime(private_t)}, {private_t}))"
+                        miss = f"({start} + {_mulmod(f'({i} - {matched})', n_t, coprime(private_t), private_t)})"
                     else:
                         miss = hit
                     idx = f"(CASE WHEN {i} < {matched} THEN {hit} ELSE {miss} END)"
@@ -916,12 +1132,17 @@ def _plan_domain(spark, d, profiles, settings, rows, copied, builds, handled, ca
         warnings.append(f"domain {d['id']}: the value format of {anchor[0]}.{anchor[1]} holds {fn.capacity:,} values "
                         f"but {next_free[0]:,} are needed; some values will repeat")
     return {"id": d["id"], "anchor": d["anchor"], "kind": fn.kind, "value": fn.detail, "anchor_values": size_t,
-            "index_space": next_free[0], "members": infos}
+            "index_space": next_free[0], "members": infos,
+            "apart": [{"table": m["table"], "column": m["column"], "reason": "no values shared with the anchor"}
+                      for m in apart]}
 
 
 def _rule_self_domain(spark, b: TableBuild, cp: ColumnProfile, prof: TableProfile, settings: Settings, n_t: int,
-                      unique: bool, calibrate: bool, t: str):
-    """A high-cardinality column on its own: the source's distinct count, skew and format, plus literals."""
+                      unique: bool, calibrate: bool, t: str, composite: tuple | None = None):
+    """A high-cardinality column on its own: the source's distinct count, skew and format, plus literals.
+
+    ``composite=(values, rows)``: this column is the second column of a composite key whose first column runs in
+    contiguous groups of rows: each row of a group takes the next value index, so the pair stays unique."""
     i = b.row_index()
     nf = _null(cp)
     growth = settings.scale if settings.grow_ids and (cp.id_like or unique) else 1.0
@@ -929,10 +1150,14 @@ def _rule_self_domain(spark, b: TableBuild, cp: ColumnProfile, prof: TableProfil
     literals = [v for v, n in (cp.literal_counts or {}).items() if n > 0]
     fn = value_fn(cp, literals, salt=sum(map(ord, f"{t}.{cp.name}")) * 7919 % 99991,
                   key_like=cp.id_like or unique, needed=size_t, type_max=int_type_max(cp.data_type))
-    if unique:
+    if composite:
+        group, pos = _group_and_position(b, composite)
+        idx = _mulmod(group, n_t, coprime(size_t), size_t, plus=pos)
+        how = f"{size_t:,} values; rows sharing a key take consecutive values, so the pair stays unique"
+    elif unique:
         idx, how = i, "row number (unique)"
     elif cp.fanout and cp.fanout.get("mean", 99) <= SPREAD_MEAN:
-        idx, how = f"pmod({i} * {coprime(size_t)}, {size_t})", f"{size_t:,} values, rows spread evenly"
+        idx, how = _mulmod(i, n_t, coprime(size_t), size_t), f"{size_t:,} values, rows spread evenly"
     else:
         label, dist, _ = (calibrate_index(spark, cp.fanout, size_t, n_t, settings.seed)
                           if calibrate and cp.fanout else ("Uniform", Uniform(), {}))

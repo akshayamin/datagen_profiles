@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 
 import yaml
@@ -38,21 +39,41 @@ def _cast_type(type_text: str) -> str:
     return "string" if t.startswith("char") or t.startswith("varchar") else type_text
 
 
-def create_target(spark, pt: dict, table_format: str = "delta") -> None:
-    """(Re)create the target table with the source DDL: types, NOT NULL, comments, partitioning, clustering."""
+def check_targets_differ(cfg: dict) -> None:
+    """Refuse to write when a target is one of the source tables: writing would replace the source data."""
+    sources = {pt["source"].lower().replace("`", "") for pt in cfg["post"]["tables"]}
+    clash = sorted(pt["target"] for pt in cfg["post"]["tables"] if pt["target"].lower().replace("`", "") in sources)
+    assert not clash, (f"targets {clash} are source tables: set another target_catalog / target_schema (or a "
+                       f"target_prefix) before generating")
+
+
+def table_ddl(pt: dict, table_format: str = "delta", if_not_exists: bool = False) -> str:
+    """CREATE TABLE text for one target: the source DDL (types, NOT NULL, comments) plus its layout and properties.
+
+    Liquid clustering (``clustering_columns``) works for Delta and managed Iceberg alike; ``properties`` (from the
+    config) become TBLPROPERTIES.
+    """
     pk = {c.lower() for c in pt["primary_key"]}
     cols = ",\n  ".join(_column_ddl(c, c["name"].lower() in pk) for c in pt["columns"])
     layout = ""
     if pt.get("partition_columns"):
         layout = "\nPARTITIONED BY (" + ", ".join(f"`{c}`" for c in pt["partition_columns"]) + ")"
-    elif pt.get("clustering_columns") and table_format.lower() == "delta":
+    elif pt.get("clustering_columns") and table_format.lower() in ("delta", "iceberg"):
         layout = "\nCLUSTER BY (" + ", ".join(f"`{c}`" for c in pt["clustering_columns"]) + ")"
     comment = f"\nCOMMENT {_q(pt['comment'])}" if pt.get("comment") else ""
-    if table_format.lower() == "delta":
-        spark.sql(f"CREATE OR REPLACE TABLE {pt['target']} (\n  {cols}\n) USING DELTA{layout}{comment}")
-    else:
+    props = pt.get("properties") or {}
+    tblprops = ("\nTBLPROPERTIES (" + ", ".join(f"{_q(k)} = {_q(str(v))}" for k, v in sorted(props.items())) + ")"
+                if props else "")
+    verb = "CREATE TABLE IF NOT EXISTS" if if_not_exists else (
+        "CREATE OR REPLACE TABLE" if table_format.lower() == "delta" else "CREATE TABLE")
+    return f"{verb} {pt['target']} (\n  {cols}\n) USING {table_format.upper()}{layout}{comment}{tblprops}"
+
+
+def create_target(spark, pt: dict, table_format: str = "delta") -> None:
+    """(Re)create the target table with the source DDL: types, NOT NULL, comments, partitioning, clustering."""
+    if table_format.lower() != "delta":
         spark.sql(f"DROP TABLE IF EXISTS {pt['target']}")
-        spark.sql(f"CREATE TABLE {pt['target']} (\n  {cols}\n) USING {table_format}{layout}{comment}")
+    spark.sql(table_ddl(pt, table_format))
 
 
 def check_config(cfg: dict) -> list[str]:
@@ -97,15 +118,38 @@ def drop_foreign_keys(spark, cfg: dict, only: list[str] | None = None) -> None:
                 spark.sql(f"ALTER TABLE {pt['target']} DROP FOREIGN KEY IF EXISTS (`{fk['column']}`)")
 
 
-def write_table(spark, cfg: dict, name: str, table_format: str = "delta", dfs: dict | None = None, log=print) -> int:
+LEAF_PARALLELISM = "spark.sql.leafNodeDefaultParallelism"
+TASK_BYTES = 512 * 1024 ** 2  # target source bytes per write task
+TASK_CELLS = 1_000_000_000  # target generated cells (rows x plan columns, helpers included) per write task
+
+
+def write_partitions(size_bytes: int | None, rows: int, plan_columns: int) -> int:
+    """Write tasks for a table: one per ~512 MB of source data, or per ~1B generated cells, whichever is more."""
+    by_size = math.ceil((size_bytes or 0) / TASK_BYTES)
+    by_work = math.ceil(rows * max(plan_columns, 1) / TASK_CELLS)
+    return max(1, by_size, by_work)
+
+
+def write_table(spark, cfg: dict, name: str, table_format: str = "delta", dfs: dict | None = None, log=print,
+                create: bool = True, min_partitions: int | None = None) -> int:
     """Generate (or copy) one target and write it with the source DDL. Returns its row count.
 
     Tables don't depend on each other: linked keys come from shared value functions, not from reading the parent,
-    so every target can be written at the same time.
+    so every target can be written at the same time. ``create=False`` writes into a target that was created
+    beforehand (e.g. from the DDL script), which must exist. The write replaces the table's rows (INSERT OVERWRITE),
+    so rerunning a table or a batch never duplicates data; the row count is checked against the plan.
+
+    ``write_partitions`` (in the table's ``post`` entry) sets the number of write tasks, so roughly the number of
+    files before any OPTIMIZE: spark.range's default parallelism is set for the write (honoured by Spark Connect
+    sessions), and the rows are coalesced to at most that many partitions (works everywhere, no shuffle).
     """
+    check_targets_differ(cfg)
     pt = next(pt for pt in cfg["post"]["tables"] if pt["name"] == name)
     t0 = time.time()
-    create_target(spark, pt, table_format)
+    if create:
+        create_target(spark, pt, table_format)
+    else:
+        assert spark.catalog.tableExists(pt["target"]), f"{pt['target']} doesn't exist: run the DDL script first"
     names = [c["name"] for c in pt["columns"]]
     if pt.get("copy") and "copy_rows" in pt:
         # rows embedded by 01 as text: the source isn't needed; the cast below restores the DDL types
@@ -120,11 +164,46 @@ def write_table(spark, cfg: dict, name: str, table_format: str = "delta", dfs: d
     # insertInto is positional: follow the target's own column order (partition columns may move to the end)
     order = spark.table(pt["target"]).columns
     df = df.select(*[F.col(f"`{n}`").cast(types[n.lower()]).alias(n) for n in order])
-    df.write.insertInto(pt["target"])
+    parts, previous = pt.get("write_partitions"), None
+    if parts and min_partitions and pt["rows"] >= 100_000_000:  # big tables use at least every core of the cluster
+        parts = max(parts, int(min_partitions))
+    if parts:
+        try:
+            previous = spark.conf.get(LEAF_PARALLELISM, None)
+            spark.conf.set(LEAF_PARALLELISM, str(int(parts)))
+        except Exception as e:  # noqa: BLE001 - a restricted session: the coalesce below still caps the count
+            log(f"{pt['target']}: couldn't set {LEAF_PARALLELISM} ({str(e).splitlines()[0][:100]})")
+        df = df.coalesce(int(parts))
+    try:
+        df.write.insertInto(pt["target"], overwrite=True)
+    finally:
+        if parts:
+            try:
+                if previous is None:
+                    spark.conf.unset(LEAF_PARALLELISM)
+                else:
+                    spark.conf.set(LEAF_PARALLELISM, previous)
+            except Exception:  # noqa: BLE001
+                pass
     count = spark.table(pt["target"]).count()
+    expected = len(pt["copy_rows"]) if pt.get("copy") and "copy_rows" in pt else pt["rows"]
     log(f"{pt['target']}: {count:,} rows ({'copied' if pt.get('copy') else 'generated'}, "
-        f"source {pt['source_rows']:,}) in {time.time() - t0:.0f}s")
+        f"source {pt['source_rows']:,}) in {time.time() - t0:.0f}s" + (f", {parts} write tasks" if parts else ""))
+    assert count == expected, f"{pt['target']}: {count:,} rows written, {expected:,} planned"
     return count
+
+
+def optimize_tables(spark, cfg: dict, only: list[str] | None = None, log=print) -> None:
+    """OPTIMIZE every clustered target (liquid clustering: CLUSTER BY, or PARTITIONED BY on managed tables).
+
+    Large inserts into a liquid-clustered table are not clustered until OPTIMIZE runs; the source tables are.
+    """
+    for pt in cfg["post"]["tables"]:
+        if (only and pt["name"] not in only) or not (pt.get("clustering_columns") or pt.get("partition_columns")):
+            continue
+        t0 = time.time()
+        spark.sql(f"OPTIMIZE {pt['target']}")
+        log(f"{pt['target']}: OPTIMIZE in {time.time() - t0:.0f}s")
 
 
 def add_key_constraints(spark, cfg: dict, only: list[str] | None = None, log=print) -> None:
@@ -152,17 +231,20 @@ def add_key_constraints(spark, cfg: dict, only: list[str] | None = None, log=pri
 
 
 def generate_tables(spark, cfg: dict, table_format: str = "delta", add_constraints: bool = True,
-                    log=print, only: list[str] | None = None) -> dict[str, int]:
+                    log=print, only: list[str] | None = None, create: bool = True,
+                    min_partitions: int | None = None) -> dict[str, int]:
     """Generate (or copy) every table in ``cfg`` and write it to its target. Returns target -> row count.
 
     Safe to re-run: Delta targets are replaced with CREATE OR REPLACE (history and grants kept) and every key constraint
     is dropped-if-exists before being added. ``only`` limits the run to some target names. Run one copy at a time.
     """
+    check_targets_differ(cfg)
     constraints = add_constraints and table_format.lower() == "delta"
     if constraints:
         drop_foreign_keys(spark, cfg, only)
     dfs = generate(spark, DataGenPlan.model_validate(cfg["plan"]))
-    counts = {pt["target"]: write_table(spark, cfg, pt["name"], table_format, dfs, log)
+    counts = {pt["target"]: write_table(spark, cfg, pt["name"], table_format, dfs, log, create=create,
+                                        min_partitions=min_partitions)
               for pt in cfg["post"]["tables"] if not only or pt["name"] in only}
     if constraints:
         add_key_constraints(spark, cfg, only, log)

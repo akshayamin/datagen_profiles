@@ -233,3 +233,51 @@ def load_target_profiles(config_path: str, cfg: dict) -> dict[str, TableProfile]
             missing.append(pt["name"])
     assert not missing, f"no target profile yet for {missing}: run the profile_target step for them first"
     return out
+
+
+# ---- re-derive: a new config from returned files, without the source
+
+def rederive(spark, config_in: str, profiles_in: str, config_out: str, overrides: dict | None = None,
+             layout: dict | None = None, log=print) -> dict:
+    """Rebuild a config from a config + profiles made elsewhere (e.g. returned by a customer), with new settings.
+
+    Building the plan needs no source data: the profiles, the measured relationships and the parsed SQL are all in
+    the returned files. ``overrides`` replace settings (``scale``, ``target_catalog``, ``target_schema``,
+    ``target_prefix``, ...). Rows of embedded lookups are carried over. ``layout`` maps source table names to
+    ``{"clustering_columns": [...], "partition_columns": [...], "properties": {...}}`` for the targets' DDL (e.g. the
+    source's real layout when the profiles couldn't read it). Writes the config and a copy of the profiles next to it.
+    """
+    from . import generate
+
+    old = generate.load_config(config_in)
+    profiles = validate.load_profiles(profiles_in)
+    rel = relationships.Relationships(**old["relationships"])
+    settings = {**old["settings"], **(overrides or {})}
+    log(f"re-deriving {config_in} with {overrides or {}}")
+    cfg = derive.derive_config(spark, profiles, rel, old["queries"], derive.Settings(**settings),
+                               log=lambda m: log(f"  {m}"))
+    embedded = {pt["source"]: pt.get("copy_rows") for pt in old["post"]["tables"] if pt.get("copy")}
+    for pt in cfg["post"]["tables"]:
+        if pt.get("copy"):
+            assert embedded.get(pt["source"]) is not None, f"{pt['source']} is copied but its rows aren't in {config_in}"
+            pt["copy_rows"] = embedded[pt["source"]]
+        spec = (layout or {}).get(short_name(pt["source"]))
+        if spec:
+            pt["clustering_columns"] = list(spec.get("clustering_columns") or [])
+            pt["partition_columns"] = list(spec.get("partition_columns") or [])
+            if spec.get("properties"):
+                pt["properties"] = dict(spec["properties"])
+            if spec.get("size_bytes") is not None:  # write tasks sized from the source table (see write_partitions)
+                plan_cols = next((len(t["columns"]) for t in cfg["plan"]["tables"] if t["name"] == pt["name"]), 0)
+                pt["write_partitions"] = 1 if pt.get("copy") else \
+                    generate.write_partitions(int(spec["size_bytes"]), pt["rows"], plan_cols)
+    if old.get("profiling"):
+        cfg["profiling"] = old["profiling"]
+    os.makedirs(os.path.dirname(config_out) or ".", exist_ok=True)
+    shutil.copyfile(profiles_in, profiles_path(config_out))
+    cfg["profiles_path"] = profiles_path(config_out)
+    cfg["derived_from"] = {"config": os.path.basename(config_in), "overrides": dict(overrides or {}),
+                           "layout_tables": sorted(layout or {})}
+    generate.save_config(cfg, config_out)
+    log(f"config written to {config_out}")
+    return cfg

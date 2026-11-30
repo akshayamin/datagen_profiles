@@ -18,6 +18,8 @@ files in a workspace folder of your choice.
 | `synth/` | The Python code the notebook imports (keep it next to the notebook) |
 | `wheels/dbldatagen-0.4.0.post2-py3-none-any.whl` | The data-generation library, installed into the notebook session only |
 | `CUSTOMER_README.md` | This guide |
+| `07_column_sizes.py` | Optional second notebook: a storage layout profile, if we ask for it (step 9) |
+| Other notebooks, `tools/`, `tests/` | Used on our side to generate and check the data. You don't need to run them |
 
 **The SQL workload isn't included; you already have it.** The notebook needs it to know which tables, joins and
 filters matter. Before running, put the `.sql` files in a folder (one or more statements per file; subfolders are
@@ -152,6 +154,19 @@ Download `customer_3x_config.yaml` and `customer_3x_config_profiles.json` (**Wor
 us through the channel we agreed.
 
 ---
+
+## 9. Storage layout profile (only if we ask)
+
+`07_column_sizes.py` measures how each column is stored, which tells us how compressible the data is: per table its
+size, files and clustering keys; per column the distinct values, NULL share, average value length and how often values
+repeat on consecutive rows, over the first rows of the table in stored order. It reads only the first data files of
+each table (about 5 minutes for 18 tables), writes nothing to any table, needs no installs (PySpark only), and its
+output holds **no data values**, only names, types and numbers.
+
+1. Import it next to the other notebook and attach serverless.
+2. Set `catalog`, `schema`, and `tables` (comma list; empty = every table in the schema). Leave `cells` and
+   `output_path` at their defaults (set `output_path` to a Volume path if the folder isn't writable).
+3. Run all, review the summary the last cell prints, and send back `column_sizes_<schema>.json`.
 
 ## Troubleshooting
 
