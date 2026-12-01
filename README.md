@@ -108,8 +108,10 @@ Two runners; use the one the source side used, so the numbers compare like for l
 `warehouse_type` (`serverless`), `warehouse_sizes` (e.g. `X-Large`), `min_clusters`/`max_clusters`, `catalog_name`,
 `schema_name`, `query_path` (folder of `.sql` files, each starting `--<id>--` and ending `;`), `concurrency`,
 `query_repetition_count`, `results_cache_enabled` (`False`), and `results_catalog`/`results_schema`/`results_table` for
-the metrics. It needs permission to create SQL warehouses and personal access tokens (it creates a 12 h token for the
-SQL connector), and installs `databricks-sql-connector` and `databricks-sdk` from PyPI (or a wheel folder offline).
+the metrics (`results_schema_location`: a `MANAGED LOCATION` for that schema, if the catalog's default storage isn't
+writable). It needs permission to create SQL warehouses and, preferably, personal access tokens (it creates a 12 h token
+for the SQL connector and falls back to the notebook's session token). Works on serverless or a cluster; the warehouse is
+stopped at the end, also when the run fails, and installs `databricks-sql-connector` and `databricks-sdk` from PyPI (or a wheel folder offline).
 
 **`08_benchmark`**:
 `08_benchmark` with `warehouse_id`, `catalog`, `schema`, `queries_dir` (a folder of `.sql` files next to the notebook
