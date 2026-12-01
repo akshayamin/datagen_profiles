@@ -41,7 +41,7 @@ flowchart LR
 | `04_inspect.py` | Read-only: files, size, clustering and history of the generated tables |
 | `05_optimize.py` | `OPTIMIZE ... FULL` (liquid clustering) for a list of tables; meant for serverless, next to generation |
 | `06_watch_run.py` | Waits for a task of another job run and succeeds/fails with it, to attach email alerts to a running job |
-| `08_benchmark.py` | Runs a folder of `.sql` files on a SQL warehouse one at a time (no result cache), then saves per-query metrics from query history |
+| `08_benchmark.py` | Runs a folder of `.sql` files on an existing SQL warehouse one at a time (no result cache), then saves per-query metrics from query history; `only=` for subsets |
 | `09_benchmark_beaker.ipynb` | The same benchmark with [beaker](https://github.com/goodwillpunning/beaker): creates/updates the warehouse `<prefix> <type> <size>`, runs the queries, stops it, appends metrics to a table. Use it to run exactly what the source side ran |
 | `synth/` | The library the notebooks import: profiler, relationships, derive (plan builder), generate, validate |
 | `tools/rederive.py` | Re-derives a returned plan with new settings (scale, target catalog/schema/prefix) and the source's table layout (clustering, properties); writes the target DDL script |
@@ -101,25 +101,40 @@ Checks that need the source tables are skipped automatically when they aren't re
 `05_optimize` with `catalog`, `schema`, `tables` (serverless). Run it after validation, and never on a table that's being
 written at the same time.
 
-### 6. Benchmark and compare
-Two runners; use the one the source side used, so the numbers compare like for like.
+### 6. Performance testing (benchmark and compare)
 
-**beaker (`09_benchmark_beaker.ipynb`)**: widgets `warehouse_prefix` (new one per iteration, e.g. `bench_iter_01`),
-`warehouse_type` (`serverless`), `warehouse_sizes` (e.g. `X-Large`), `min_clusters`/`max_clusters`, `catalog_name`,
-`schema_name`, `query_path` (folder of `.sql` files, each starting `--<id>--` and ending `;`), `concurrency`,
-`query_repetition_count`, `results_cache_enabled` (`False`), and `results_catalog`/`results_schema`/`results_table` for
-the metrics (`results_schema_location`: a `MANAGED LOCATION` for that schema, if the catalog's default storage isn't
-writable). It needs permission to create SQL warehouses and, preferably, personal access tokens (it creates a 12 h token
-for the SQL connector and falls back to the notebook's session token). Works on serverless or a cluster; the warehouse is
-stopped at the end, also when the run fails, and installs `databricks-sql-connector` and `databricks-sdk` from PyPI (or a wheel folder offline).
+| Script | Use it for | Output |
+|---|---|---|
+| `09_benchmark_beaker.ipynb` | Running the suite **the way the source side ran it** ([beaker](https://github.com/goodwillpunling/beaker) 2.0.0, bundled in `wheels/`): it creates or updates the warehouse `<warehouse_prefix> <warehouse_type> <size>`, runs every query file one at a time with the result cache off, appends the per-query metrics to a table, and stops the warehouse | Delta table `<results_catalog>.<results_schema>.<results_table>` (same columns as a query-history export) |
+| `08_benchmark.py` | Quick runs and subsets (`only=q001,q002`) on an existing warehouse, without beaker: one statement at a time through the Statement Execution API, a unique comment per query so the result cache can't answer | `results/bench_<label>-<id>.json` next to the notebook |
+| `tools/compare_benchmark.py` | Comparing a run with the source's run: totals, per-query time / bytes read / rows read / spill, the biggest time differences, and queries whose row counts differ | Printed report, optional `--json-out` |
 
-**`08_benchmark`**:
-`08_benchmark` with `warehouse_id`, `catalog`, `schema`, `queries_dir` (a folder of `.sql` files next to the notebook
-or an absolute path), optional `only` and `label`. It writes `results/bench_<label>-<id>.json`. Then:
+Query files: one or more statements per `.sql` file, each starting with a `--<query id>--` line and ending with `;` (beaker's format; `08_benchmark` runs one statement per file). Tables are unqualified and resolve to the catalog and schema you pass.
+
+**Run with beaker (`09_benchmark_beaker.ipynb`).** Import the notebook next to `wheels/` and a `queries/` folder, then set the widgets (or the same names as job parameters):
+
+| Widget | Typical value | Meaning |
+|---|---|---|
+| `warehouse_prefix` | `bench_iter_01` | A new one per iteration: each iteration gets its own warehouse, like the source side's runs |
+| `warehouse_type`, `warehouse_sizes` | `serverless`, `X-Large` | Match the source side's warehouse |
+| `min_clusters`, `max_clusters` | `1`, `1` | No scaling |
+| `catalog_name`, `schema_name` | your generated tables | Where the unqualified table names resolve |
+| `query_path` | `queries/` | Folder of `.sql` files (or one file) |
+| `concurrency`, `query_repetition_count` | `1`, `1` | Sequential, each query once |
+| `results_cache_enabled`, `disk_cache_enabled` | `False`, `False` | No result cache; no table pre-warming |
+| `results_catalog`, `results_schema`, `results_table` | e.g. `main`, `bench_results`, `query_metrics` | Where the metrics are appended (the schema is created if needed) |
+| `results_schema_location` | empty, or an `s3://…` path | `MANAGED LOCATION` for a new results schema, when the catalog's default storage isn't writable |
+
+It needs permission to create SQL warehouses (and to create personal access tokens, preferably: it creates a 12 h token for beaker's SQL connections and falls back to the notebook's session token), `CREATE SCHEMA` on the results catalog, and PyPI access for `databricks-sql-connector` and `databricks-sdk` (or add `--no-index --find-links <wheel folder>` to the install cell). It runs on serverless or a cluster, and stops the warehouse at the end, also when a run fails. **Smoke-test first** with `query_path` pointing at a folder of two fast queries: it checks the install, the token, the warehouse creation and the results table in a few minutes.
+
+**Compare with the source side.** Export the iteration's rows from the metrics table as CSV (`SELECT * FROM <results table> WHERE warehouse_name = 'bench_iter_01 serverless X-Large'`), or use an `08_benchmark` JSON, then:
 ```
-python tools/compare_benchmark.py --ours results/bench_iter01-xxxx.json \
-    --baseline source_query_history_iter_01.csv source_query_history_iter_02.csv --json-out compare.json
+python tools/compare_benchmark.py --ours bench_iter_01.csv \
+    --baseline source_iter_01.csv source_iter_02.csv source_iter_03.csv --json-out compare.json
 ```
+`--baseline` takes the source side's query-history export (several files = several iterations: the first is compared, and the median of all is shown). Queries are matched by their `--<word>-<NNN>--` tag (`--name-regex` to change it) or, failing that, by their text against `--queries-dir`.
+
+**Run with `08_benchmark`.** Widgets `warehouse_id`, `catalog`, `schema`, `queries_dir` (folder next to the notebook or an absolute path), optional `only`, `timeout_s` (per query) and `label`.
 
 ## Tests
 ```
