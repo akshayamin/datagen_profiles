@@ -152,5 +152,7 @@ pytest -q            # ~2 min on local Spark; -m slow for the longer runs
   skew difference (WARN/FAIL on the "rows-per-value shape" checks).
 - **Tiny overlaps.** Join overlaps are measured on a key-hash sample. Very small overlaps (a few dozen shared keys) can
   be lost or come out larger, which changes the row counts of queries that depend on them.
-- **Plans.** Some join + aggregate queries depend on table statistics: compare plans (`EXPLAIN`) and run
-  `ANALYZE TABLE ... COMPUTE STATISTICS FOR COLUMNS ...` on the targets if the source has statistics.
+- **Plans.** Some join + aggregate queries depend on table statistics: compare plans (`EXPLAIN`) with the source
+  side's, and add statistics only where the source has them, on those columns only (`ANALYZE TABLE ... COMPUTE
+  STATISTICS FOR COLUMNS <join/group-by columns>`). Avoid `FOR ALL COLUMNS` on wide tables: every query then fetches
+  more metadata at planning time, and the setup no longer matches the source's.
