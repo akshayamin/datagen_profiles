@@ -3,7 +3,8 @@
     python tools/compare_benchmark.py --ours results/bench_iter01-xxxx.json [results/bench_rerun-yyyy.json ...] \
         --baseline perf_run_iter_01.csv [perf_run_iter_02.csv ...] [--queries-dir queries/] [--json-out compare.json]
 
-``--ours``: one or more JSON files written by ``08_benchmark``; a later file replaces earlier results for the same
+``--ours``: one or more JSON files written by ``08_benchmark``, or CSV exports of a beaker metrics table
+(``09_benchmark_beaker``); a later file replaces earlier results for the same
 query (e.g. a rerun of failed queries). ``--baseline``: one or more CSV exports of the source's query history with at
 least ``query_text``, ``duration`` (ms), ``rows_produced`` and ``metrics`` (JSON with ``read_bytes``,
 ``rows_read_count``, ``spill_to_disk_bytes``...). Several files = several iterations: the first is compared, and the
@@ -50,9 +51,16 @@ def load_baseline(paths, name_regex, queries_dir):
     return runs
 
 
-def load_ours(paths):
+def load_ours(paths, name_regex=r"--\w+-(\d{3})--", queries_dir=None):
     out = {}
     for path in paths:
+        if path.endswith(".csv"):  # a beaker metrics table exported as CSV: same columns as a query-history export
+            for q, runs in load_baseline([path], name_regex, queries_dir).items():
+                r = runs[-1]
+                out[q] = {"ok": r["status"] in (None, "", "FINISHED"), "state": r["status"], "error": None,
+                          "secs": r["secs"], "rows": r["rows"], "read_bytes": r["read_bytes"], "rows_read": r["rows_read"],
+                          "spill": r["spill"]}
+            continue
         for r in json.load(open(path))["runs"]:
             m = r.get("metrics") or {}
             out[r["q"]] = {"ok": r.get("state") == "SUCCEEDED", "state": r.get("state"), "error": r.get("error"),
@@ -72,7 +80,7 @@ def main(argv=None):
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--json-out")
     a = ap.parse_args(argv)
-    base, ours = load_baseline(a.baseline, a.name_regex, a.queries_dir), load_ours(a.ours)
+    base, ours = load_baseline(a.baseline, a.name_regex, a.queries_dir), load_ours(a.ours, a.name_regex, a.queries_dir)
 
     rows = []
     for q in sorted(set(base) | set(ours)):
